@@ -1,0 +1,99 @@
+name: Build Syntra DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build arm64 DMG
+    runs-on: macos-14
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          XCODE=$(ls /Applications | grep "Xcode_" | sort -V | tail -1)
+          sudo xcode-select -s "/Applications/$XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install xcbeautify
+        run: brew install xcbeautify
+
+      - name: Install create-dmg
+        run: brew install create-dmg
+
+      - name: Build release app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project 10x-macos.xcodeproj \
+            -scheme 10x-macos \
+            -configuration Release \
+            -destination "generic/platform=macOS" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            MACOSX_DEPLOYMENT_TARGET=12.5 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64 \
+            | xcbeautify
+
+      - name: Locate built .app
+        run: |
+          APP=$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release" -maxdepth 2 -name "*.app" | head -1)
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "Found: $APP"
+
+      - name: Ad-hoc sign the app
+        run: |
+          codesign --force --deep --sign - "$APP"
+
+      - name: Determine version
+        run: |
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+          else
+            VER="$(date +%Y%m%d%H%M)"
+          fi
+          echo "VERSION=$VER" >> "$GITHUB_ENV"
+
+      - name: Create DMG
+        run: |
+          DMG_NAME="Syntra-${VERSION}-arm64.dmg"
+          APP_BASENAME=$(basename "$APP")
+
+          create-dmg \
+            --volname "Syntra" \
+            --window-pos 200 120 \
+            --window-size 600 420 \
+            --icon-size 100 \
+            --icon "$APP_BASENAME" 170 200 \
+            --hide-extension "$APP_BASENAME" \
+            --app-drop-link 430 200 \
+            --no-internet-enable \
+            "$RUNNER_TEMP/$DMG_NAME" \
+            "$(dirname "$APP")/"
+
+          echo "DMG=$RUNNER_TEMP/$DMG_NAME"    >> "$GITHUB_ENV"
+          echo "DMG_NAME=$DMG_NAME"            >> "$GITHUB_ENV"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.DMG_NAME }}
+          path: ${{ env.DMG }}
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.DMG }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
